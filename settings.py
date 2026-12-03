@@ -54,6 +54,11 @@ DEFAULT_CONFIG = {
     "theme": "system",
     "manual_widget_width": 200,
     "manual_widget_height": 200,
+    "show_disconnected": True,
+    # {device_key: False} hides a device; missing keys are visible.
+    "device_visibility": {},
+    # {device_key: {"name", "type"}} — every device Berry has ever seen.
+    "known_devices": {},
     "colors": {
         "light": {
             "background": "#e8e8ed",
@@ -62,6 +67,8 @@ DEFAULT_CONFIG = {
             "item_text": "#1d1d1f",
             "icon": "#6e6e73",
             "empty_text": "#86868b",
+            "connected_background": "rgba(52, 199, 89, 0.22)",
+            "connected_dot": "#34C759",
         },
         "dark": {
             "background": "#2c2d30",
@@ -70,9 +77,61 @@ DEFAULT_CONFIG = {
             "item_text": "#f5f5f7",
             "icon": "#f5f5f7",
             "empty_text": "#a1a1a6",
+            "connected_background": "rgba(48, 209, 88, 0.24)",
+            "connected_dot": "#30D158",
         },
     },
 }
+
+_TYPE_LABELS = {
+    "headphone": "Audio", "keyboard": "Keyboard", "mouse": "Mouse",
+    "controller": "Controller", "computer": "Computer", "bluetooth": "Bluetooth",
+}
+
+
+def scan_known_devices(config, max_age=10):
+    """Queries the OS for devices, merges them into config["known_devices"],
+    and returns (known_devices_dict, {key: connected_bool})."""
+    from . import utils
+    try:
+        live = utils.get_devices(max_age=max_age)
+    except Exception as e:
+        print(f"Berry: device scan failed: {e}")
+        live = []
+    known = config.setdefault("known_devices", {})
+    status = {}
+    for device in live:
+        key = device.get("key")
+        if not key:
+            continue
+        known[key] = {"name": device.get("name", "Unknown Device"), "type": device.get("type", "bluetooth")}
+        status[key] = bool(device.get("connected"))
+    return known, status
+
+
+def sorted_known_devices(known, status):
+    """Connected first, then paired-and-present, then remembered-only, by name."""
+    def rank(item):
+        key, info = item
+        if status.get(key):
+            group = 0
+        elif key in status:
+            group = 1
+        else:
+            group = 2
+        return (group, str(info.get("name", "")).lower())
+    return sorted((known or {}).items(), key=rank)
+
+
+def device_status_text(key, info, status):
+    kind = _TYPE_LABELS.get(info.get("type", "bluetooth"), "Bluetooth")
+    if status.get(key):
+        state = "Connected now"
+    elif key in status:
+        state = "Paired"
+    else:
+        state = "Not currently paired"
+    return f"{state} · {kind}"
 
 # ─── UI Components ───────────────────────────────────────────────────────────
 
@@ -397,8 +456,8 @@ _NATURAL_W, _NATURAL_H = 200, 240
 
 _PREVIEW_DEVICE_SETS = {
     "devices": [
-        {"name": "AirPods Pro", "type": "headphone"},
-        {"name": "Magic Keyboard", "type": "keyboard"},
+        {"name": "AirPods Pro", "type": "headphone", "key": "preview_airpods", "connected": True},
+        {"name": "Magic Keyboard", "type": "keyboard", "key": "preview_keyboard", "connected": False},
     ],
     "empty": [],
 }
@@ -474,6 +533,7 @@ class BerryPreviewWidget(QWidget):
         widget_is_dark = self._resolve_theme_is_dark()
 
         devices = _PREVIEW_DEVICE_SETS.get(self._variant, _PREVIEW_DEVICE_SETS["devices"])
+        devices = addon_module.prepare_devices(devices, self.config)
         css = addon_module.generate_css(widget_is_dark, self.config)
         html_content = addon_module.generate_html(devices, self.config, is_dark=widget_is_dark)
 
@@ -858,11 +918,44 @@ class BerrySettingsDialog(QDialog):
         appearance_group.add_widget(opacity_row)
         scroll_layout.addWidget(appearance_group)
 
+        # ── Devices Section ──────────────────────────────────────────
+        self.devices_group = SectionGroup(
+            "Devices", self,
+            "Choose which Bluetooth devices appear in the widget. "
+            "Connected devices are listed first and highlighted in green.",
+        )
+        show_row = QWidget()
+        show_row_layout = QHBoxLayout(show_row)
+        show_row_layout.setContentsMargins(0, 0, 0, 0)
+        show_row_layout.addWidget(QLabel("Show paired devices that aren't connected"))
+        show_row_layout.addStretch()
+        self.show_disconnected_toggle = AnimatedToggleButton(self, tokens["accent"])
+        self.show_disconnected_toggle.toggled.connect(self._on_show_disconnected_changed)
+        show_row_layout.addWidget(self.show_disconnected_toggle)
+        self.devices_group.add_widget(show_row)
+
+        self.device_rows_container = QWidget()
+        self.device_rows_layout = QVBoxLayout(self.device_rows_container)
+        self.device_rows_layout.setContentsMargins(0, 0, 0, 0)
+        self.device_rows_layout.setSpacing(8)
+        self.devices_group.add_widget(self.device_rows_container)
+
+        self.rescan_button = QPushButton("Rescan devices")
+        self.rescan_button.setObjectName("cancelButton")
+        self.rescan_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.rescan_button.setAutoDefault(False)
+        self.rescan_button.clicked.connect(self._rescan_devices)
+        self.devices_group.add_widget(self.rescan_button)
+        scroll_layout.addWidget(self.devices_group)
+        self._device_status = {}
+        self._rescan_devices()
+
         # ── Colors Section ───────────────────────────────────────────
         colors_group = SectionGroup("Colors", self)
 
         self.color_buttons = {"light": {}, "dark": {}}
-        color_keys = ["background", "title", "item_background", "item_text", "icon", "empty_text"]
+        color_keys = ["background", "title", "item_background", "item_text", "icon", "empty_text",
+                      "connected_background", "connected_dot"]
         friendly_names = {
             "background": "Background",
             "title": "Title",
@@ -870,6 +963,8 @@ class BerrySettingsDialog(QDialog):
             "item_text": "Item Text",
             "icon": "Icon",
             "empty_text": "Empty Text",
+            "connected_background": "Connected Background",
+            "connected_dot": "Connected Dot",
         }
 
         # Light colors header
@@ -880,7 +975,7 @@ class BerrySettingsDialog(QDialog):
         for key in color_keys:
             row = self._create_color_row(
                 friendly_names[key],
-                self.config["colors"]["light"][key],
+                self.config["colors"]["light"].get(key, DEFAULT_CONFIG["colors"]["light"][key]),
                 "light", key,
             )
             colors_group.add_widget(row)
@@ -900,7 +995,7 @@ class BerrySettingsDialog(QDialog):
         for key in color_keys:
             row = self._create_color_row(
                 friendly_names[key],
-                self.config["colors"]["dark"][key],
+                self.config["colors"]["dark"].get(key, DEFAULT_CONFIG["colors"]["dark"][key]),
                 "dark", key,
             )
             colors_group.add_widget(row)
@@ -1016,6 +1111,53 @@ class BerrySettingsDialog(QDialog):
 
         return row
 
+    def _rescan_devices(self, *_args):
+        _known, self._device_status = scan_known_devices(self.config, max_age=0 if _args else 10)
+        self._rebuild_device_rows()
+
+    def _rebuild_device_rows(self):
+        while self.device_rows_layout.count():
+            item = self.device_rows_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        tokens = self._theme_tokens()
+        known = self.config.get("known_devices", {}) or {}
+        if not known:
+            empty = QLabel("No Bluetooth devices found yet.")
+            empty.setStyleSheet(f"color: {tokens['muted']};")
+            self.device_rows_layout.addWidget(empty)
+            return
+        visibility = self.config.setdefault("device_visibility", {})
+        for key, info in sorted_known_devices(known, self._device_status):
+            row = QFrame()
+            row.setObjectName("colorRow")
+            row.setStyleSheet(
+                f"QFrame#colorRow {{ background-color: {tokens['panel']}; "
+                f"border: 1px solid {tokens['border']}; border-radius: 12px; }}"
+            )
+            layout = QHBoxLayout(row)
+            layout.setContentsMargins(16, 8, 16, 8)
+            text = QLabel(
+                f"<b>{info.get('name', 'Unknown Device')}</b><br>"
+                f"<span style='font-size:11px; color:{tokens['muted']};'>"
+                f"{device_status_text(key, info, self._device_status)}</span>"
+            )
+            text.setStyleSheet("border: none; background: transparent;")
+            layout.addWidget(text, 1)
+            toggle = AnimatedToggleButton(row, tokens["accent"])
+            toggle.setChecked(visibility.get(key, True) is not False)
+            toggle.toggled.connect(partial(self._on_device_visibility_changed, key))
+            layout.addWidget(toggle)
+            self.device_rows_layout.addWidget(row)
+
+    def _on_device_visibility_changed(self, key, checked):
+        self.config.setdefault("device_visibility", {})[key] = bool(checked)
+        self._refresh_preview()
+
+    def _on_show_disconnected_changed(self, checked):
+        self.config["show_disconnected"] = bool(checked)
+        self._refresh_preview()
+
     def _on_opacity_changed(self, value):
         self.opacity_value_label.setText(f"{value}%")
         self.config["background_opacity_percent"] = value
@@ -1045,9 +1187,15 @@ class BerrySettingsDialog(QDialog):
         self.opacity_slider.blockSignals(False)
         self.opacity_value_label.setText(f"{opacity}%")
 
+        self.show_disconnected_toggle.blockSignals(True)
+        self.show_disconnected_toggle.setChecked(self.config.get("show_disconnected", True))
+        self.show_disconnected_toggle.blockSignals(False)
+        if hasattr(self, "device_rows_layout"):
+            self._rebuild_device_rows()
+
         for theme_mode, buttons in self.color_buttons.items():
             for key, button in buttons.items():
-                color_str = self.config["colors"][theme_mode][key]
+                color_str = self.config["colors"][theme_mode].get(key, DEFAULT_CONFIG["colors"][theme_mode][key])
                 _apply_swatch_style(button, color_str)
 
         # Connect theme button signals after loading to avoid spurious updates
@@ -1064,7 +1212,7 @@ class BerrySettingsDialog(QDialog):
         self._refresh_preview()
 
     def pick_color(self, button, mode, key):
-        current_color_str = self.config["colors"][mode][key]
+        current_color_str = self.config["colors"][mode].get(key, DEFAULT_CONFIG["colors"][mode][key])
 
         try:
             import importlib
@@ -1108,7 +1256,10 @@ class BerrySettingsDialog(QDialog):
                 self._refresh_preview()
 
     def on_restore_defaults(self):
+        known = copy.deepcopy(self.config.get("known_devices", {}))
         self.config = copy.deepcopy(DEFAULT_CONFIG)
+        self.config["known_devices"] = known
+        self.theme_button_group.buttonClicked.disconnect(self._on_theme_changed)
         self.load_settings()
 
     def save_and_close(self):
@@ -1350,6 +1501,43 @@ except Exception:
     _bws = None
 
 if _bws is not None:
+    # ── Devices tab ──────────────────────────────────────────────────
+    def _bento_devices_page(known, device_status):
+        display = _bws.section("Display", [
+            _bws.field(
+                "show_disconnected", "Show paired devices that aren't connected", "bool",
+                default=True,
+                description="Connected devices are always listed first with a green highlight.",
+            ),
+            _bws.field(
+                "rescan_devices", "Look for new devices", "action",
+                button_label="Rescan",
+                description="Turn a device on, then rescan to add it here.",
+            ),
+        ])
+        device_fields = []
+        for key, info in sorted_known_devices(known, device_status):
+            device_fields.append(_bws.field(
+                f"device_visibility.{key}", info.get("name", "Unknown Device"), "bool",
+                default=True,
+                description=device_status_text(key, info, device_status),
+            ))
+        if not device_fields:
+            device_fields.append(_bws.field(
+                "devices_empty_note", "No Bluetooth devices found yet", "info",
+                default="Pair a device in your system settings, then press Rescan.",
+            ))
+        devices = _bws.section(
+            "Known devices", device_fields,
+            "Switch off anything you'll never use with Anki (TVs, cars, other PCs) to keep the widget tidy.",
+        )
+        # id "connections" picks up Onigiri's bluetooth nav icon.
+        return _bws.page(
+            "connections", "Devices", [display, devices],
+            "Choose which Bluetooth devices the widget shows.", "D",
+        )
+
+
     class BerrySettingsDialog(_bws.BentoSettingsDialog):
         def __init__(self, parent=None, addon_package=None, config=None):
             package = addon_package or mw.addonManager.addonFromModule(__name__)
@@ -1369,6 +1557,7 @@ if _bws is not None:
             def preview(updated, variant, theme):
                 addon = importlib.import_module(__package__)
                 devices = _PREVIEW_DEVICE_SETS.get(variant, _PREVIEW_DEVICE_SETS["devices"])
+                devices = addon.prepare_devices(devices, updated)
                 dark = theme == "dark"
                 css = addon.generate_css(dark, updated)
                 body = addon.generate_html(devices, updated, is_dark=dark)
@@ -1380,6 +1569,8 @@ if _bws is not None:
                 "background": "Background", "title": "Title",
                 "item_background": "Item background", "item_text": "Item text",
                 "icon": "Icon", "empty_text": "Empty-state text",
+                "connected_background": "Connected background",
+                "connected_dot": "Connected dot",
             }
             for mode in ("light", "dark"):
                 for key, label in labels.items():
@@ -1403,6 +1594,14 @@ if _bws is not None:
                                  "The preview uses Berry's production CSS and device markup."),
                 ], "Colors and behavior for the Bluetooth device card.", "B"),
             ]
+            appearance_pages = pages
+            # Pick up devices that are on right now before building the list.
+            scan_config = copy.deepcopy(source)
+            known, device_status = scan_known_devices(scan_config)
+            if known != source.get("known_devices"):
+                source["known_devices"] = copy.deepcopy(known)
+                mw.addonManager.writeConfig(package, source)
+            pages = pages + [_bento_devices_page(known, device_status)]
             super().__init__(
                 parent, title="Berry", subtitle="Bluetooth devices at a glance",
                 accent="#BD87FA", pages=pages, config=source, defaults=DEFAULT_CONFIG,
@@ -1412,3 +1611,12 @@ if _bws is not None:
                 preview_variants=[{"value": "devices", "label": "Devices"}, {"value": "empty", "label": "Empty"}],
                 bugs_url="https://github.com/thepeacemonk/Berry",
             )
+            self._appearance_pages = appearance_pages
+
+        def handle_action(self, action):
+            if action != "rescan_devices":
+                return super().handle_action(action)
+            known, device_status = scan_known_devices(self.config, max_age=0)
+            self.pages = copy.deepcopy(self._appearance_pages) + [_bento_devices_page(known, device_status)]
+            self._save()
+            return {"ok": True}
