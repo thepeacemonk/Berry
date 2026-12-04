@@ -52,6 +52,8 @@ DEFAULT_CONFIG = {
     "widget_title": "Bluetooth Devices",
     "background_opacity_percent": 100,
     "theme": "system",
+    # Take colors, font and card effect from the active Onigiri theme.
+    "match_onigiri_theme": True,
     "manual_widget_width": 200,
     "manual_widget_height": 200,
     "show_disconnected": True,
@@ -1564,6 +1566,8 @@ if _bws is not None:
                 wallpaper = bento_integration.main_menu_wallpaper(dark)
                 return _bws.preview_document(body, css, dark=dark, wallpaper=wallpaper)
 
+            # Berry's own look only applies while it isn't following Onigiri.
+            _custom_look = {"match_onigiri_theme": "false"}
             color_fields = []
             labels = {
                 "background": "Background", "title": "Title",
@@ -1577,21 +1581,27 @@ if _bws is not None:
                     color_fields.append(_bws.field(
                         f"colors.{mode}.{key}", f"{mode.title()} · {label}", "color",
                         default=DEFAULT_CONFIG["colors"][mode][key],
+                        show_if=_custom_look,
                     ))
 
             pages = [
                 _bws.page("appearance", "Appearance", [
                     _bws.section("Widget surface", [
                         _bws.field("widget_title", "Title", default="Bluetooth Devices"),
-                        _bws.field("theme", "Theme", "select", default="system", options=[
+                        _bws.field(
+                            "match_onigiri_theme", "Match Onigiri theme", "bool", default=True,
+                            description="Use the colors, fonts and card style of your active Onigiri theme. "
+                                        "Turn off to pick Berry's own colors.",
+                        ),
+                        _bws.field("theme", "Theme", "select", default="system", show_if=_custom_look, options=[
                             {"value": "system", "label": "System"},
                             {"value": "light", "label": "Light"},
                             {"value": "dark", "label": "Dark"},
                         ]),
-                        _bws.field("background_opacity_percent", "Background opacity", "range", default=100, minimum=0, maximum=100, unit="%"),
+                        _bws.field("background_opacity_percent", "Background opacity", "range", default=100, minimum=0, maximum=100, unit="%", show_if=_custom_look),
                     ]),
                     _bws.section("Light and dark colors", color_fields,
-                                 "The preview uses Berry's production CSS and device markup."),
+                                 "Used when Match Onigiri theme is off. The preview uses Berry's production CSS and device markup."),
                 ], "Colors and behavior for the Bluetooth device card.", "B"),
             ]
             appearance_pages = pages
