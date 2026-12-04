@@ -6,29 +6,152 @@ import subprocess
 import os
 import json
 import re
+import time
+import copy
 from typing import List, Dict, Any
 
-def get_connected_devices() -> List[Dict[str, Any]]:
+def device_key(address: str, name: str = "") -> str:
+    """Stable, config-safe identifier for a device (no dots, lowercase).
+
+    Prefers the Bluetooth MAC address; falls back to a sanitized name."""
+    text = str(address or "")
+    match = re.search(r"([0-9A-Fa-f]{2}[:\-_]?){5}[0-9A-Fa-f]{2}", text)
+    if match:
+        return "mac_" + re.sub(r"[^0-9a-f]", "", match.group(0).lower())
+    base = re.sub(r"[^0-9a-z]+", "_", (name or text).lower()).strip("_")
+    return "name_" + (base or "unknown")
+
+
+def _make_device(name: str, address: str, connected: bool) -> Dict[str, Any]:
+    return {
+        "name": name.strip(),
+        "type": classify_device(name),
+        "address": address,
+        "key": device_key(address, name),
+        "connected": bool(connected),
+    }
+
+
+_CACHE = {"time": 0.0, "devices": None}
+
+
+def get_devices(max_age: float = 10.0) -> List[Dict[str, Any]]:
     """
-    Detects connected Bluetooth devices based on the operating system.
-    Returns a list of dictionaries, where each dictionary represents a device.
+    Returns every paired/known Bluetooth device, each with a "connected" flag.
+
+    Results are cached for `max_age` seconds so that frequent deck-browser
+    refreshes (and settings toggles) don't re-run the OS query every time.
+    Pass max_age=0 to force a fresh scan.
     """
+    now = time.monotonic()
+    if _CACHE["devices"] is not None and now - _CACHE["time"] < max_age:
+        return copy.deepcopy(_CACHE["devices"])
+    devices = _scan_devices()
+    _CACHE["time"] = time.monotonic()
+    _CACHE["devices"] = copy.deepcopy(devices)
+    return devices
+
+
+def cached_devices():
+    """Last scan result (any age), or None if nothing has been scanned yet.
+    Never blocks — used for instant rendering."""
+    if _CACHE["devices"] is None:
+        return None
+    return copy.deepcopy(_CACHE["devices"])
+
+
+def _scan_devices() -> List[Dict[str, Any]]:
     platform = sys.platform
     if platform == "darwin":  # macOS
-        return get_macos_devices()
+        devices = get_macos_devices()
     elif platform == "win32":  # Windows
-        return get_windows_devices()
+        devices = get_windows_devices()
     elif platform.startswith("linux"):  # Linux
-        return get_linux_devices()
+        devices = get_linux_devices()
     else:
         print(f"Berry: Unsupported platform '{platform}'")
         return []
 
+    # De-duplicate by key, keeping the "connected" entry if any copy is connected.
+    merged: Dict[str, Dict[str, Any]] = {}
+    for device in devices:
+        existing = merged.get(device["key"])
+        if existing is None:
+            merged[device["key"]] = device
+        elif device.get("connected") and not existing.get("connected"):
+            existing["connected"] = True
+    return list(merged.values())
+
+
+def get_connected_devices() -> List[Dict[str, Any]]:
+    """Backwards-compatible helper: only devices that are actively connected."""
+    return [d for d in get_devices() if d.get("connected")]
+
+
+def _hidden_startupinfo():
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    return si
+
+
 def get_windows_devices() -> List[Dict[str, Any]]:
     """
-    Fetches connected Bluetooth devices on Windows using PnP (with aggressive filtering).
+    Fetches paired Bluetooth devices on Windows plus their live connection state.
+
+    Only the device-level PnP nodes (BTHENUM\\DEV_xxx / BTHLE\\DEV_xxx) are used,
+    which gives exactly one entry per paired device and skips the adapter
+    itself and all the profile/service sub-nodes. Connection state comes from
+    the DEVPKEY_Device_IsConnected property.
     """
-    return get_windows_devices_pnp()
+    devices = get_windows_devices_paired()
+    if devices is None:
+        # Query failed entirely; fall back to the old keyword-filtered list.
+        return get_windows_devices_pnp()
+    return devices
+
+
+def get_windows_devices_paired():
+    ps_script = r"""
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$key = '{83DA6326-97A6-4088-9453-A1923F573B29} 15'
+$devs = @(Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue |
+  Where-Object { $_.InstanceId -match '^(BTHENUM|BTHLE)\\DEV_' })
+$props = @{}
+if ($devs.Count -gt 0) {
+  # One batched property query instead of one call per device.
+  $devs | Get-PnpDeviceProperty -KeyName $key -ErrorAction SilentlyContinue |
+    ForEach-Object { $props[$_.InstanceId] = $_.Data }
+}
+$out = @($devs | ForEach-Object {
+  [pscustomobject]@{ Name = $_.FriendlyName; Id = $_.InstanceId; Connected = $props[$_.InstanceId] }
+})
+ConvertTo-Json -InputObject @($out) -Compress
+"""
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_script],
+            capture_output=True, text=True, check=True, timeout=15,
+            startupinfo=_hidden_startupinfo(), encoding="utf-8", errors="replace",
+        )
+        raw = result.stdout.strip()
+        if not raw:
+            return []
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            data = [data]
+        devices = []
+        for info in data or []:
+            name = (info or {}).get("Name")
+            if not name:
+                continue
+            devices.append(_make_device(name, info.get("Id", ""), info.get("Connected") is True))
+        return devices
+    except FileNotFoundError:
+        print("Berry Error: PowerShell is not available on this system.")
+    except Exception as e:
+        print(f"Berry Error: Could not get paired devices on Windows. {e}")
+    return None
+
 
 def get_windows_devices_winrt() -> List[Dict[str, Any]]:
     """
@@ -67,11 +190,7 @@ def get_windows_devices_winrt() -> List[Dict[str, Any]]:
         for device_info in data:
             name = device_info.get("Name")
             if name:
-                devices.append({
-                    "name": name,
-                    "type": classify_device(name),
-                    "address": device_info.get("Id", "N/A")
-                })
+                devices.append(_make_device(name, device_info.get("Id", ""), True))
                 
     except Exception as e:
         print(f"Berry Error: WinRT discovery failed. {e}")
@@ -129,11 +248,8 @@ def get_windows_devices_pnp() -> List[Dict[str, Any]]:
                 if any(keyword in name_lower for keyword in invalid_keywords):
                     continue
                     
-                devices.append({
-                    "name": name,
-                    "type": classify_device(name),
-                    "address": device_info.get("DeviceID", "N/A")
-                })
+                # Legacy fallback can't tell connected from paired.
+                devices.append(_make_device(name, device_info.get("DeviceID", ""), False))
 
     except FileNotFoundError:
         print("Berry Error: PowerShell is not available on this system.")
@@ -144,40 +260,46 @@ def get_windows_devices_pnp() -> List[Dict[str, Any]]:
         
     return devices
 
+def _bluetoothctl_devices(*args) -> Dict[str, str]:
+    """Runs `bluetoothctl <args>` and returns {address: name}."""
+    found = {}
+    try:
+        result = subprocess.run(
+            ["bluetoothctl", *args], capture_output=True, text=True, timeout=10
+        )
+        pattern = re.compile(r"Device\s([0-9A-Fa-f:]{17})\s(.+)")
+        for line in result.stdout.splitlines():
+            match = pattern.search(line)
+            if match:
+                address, name = match.groups()
+                found[address.strip()] = name.strip()
+    except FileNotFoundError:
+        raise
+    except Exception as e:
+        print(f"Berry Error: bluetoothctl {' '.join(args)} failed. {e}")
+    return found
+
+
 def get_linux_devices() -> List[Dict[str, Any]]:
     """
-    Fetches connected Bluetooth devices on Linux using bluetoothctl.
+    Fetches paired Bluetooth devices on Linux using bluetoothctl.
     """
     devices = []
     try:
-        cmd = ["bluetoothctl", "devices", "Connected"]
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, check=True, timeout=10
-        )
-        
-        output = result.stdout.strip()
-        # Regex to capture MAC address and device name
-        # e.g., Device 12:34:56:78:9A:BC My Bluetooth Keyboard
-        pattern = re.compile(r"Device\s([0-9A-Fa-f:]{17})\s(.+)")
-        
-        for line in output.split('\n'):
-            match = pattern.match(line)
-            if match:
-                address, name = match.groups()
-                devices.append({
-                    "name": name.strip(),
-                    "type": classify_device(name),
-                    "address": address.strip()
-                })
-
+        connected = _bluetoothctl_devices("devices", "Connected")
+        paired = _bluetoothctl_devices("devices", "Paired")
+        if not paired:
+            paired = _bluetoothctl_devices("paired-devices")  # older BlueZ
+        all_devices = dict(paired)
+        all_devices.update(connected)
+        for address, name in all_devices.items():
+            devices.append(_make_device(name, address, address in connected))
     except FileNotFoundError:
         print("Berry Error: 'bluetoothctl' command not found. Please ensure bluez-utils is installed.")
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-        print(f"Berry Error: Could not get devices on Linux. {e}")
     except Exception as e:
         print(f"Berry Error: An unexpected error occurred on Linux. {e}")
-
     return devices
+
 
 def get_macos_devices() -> List[Dict[str, Any]]:
     """
@@ -195,19 +317,17 @@ def get_macos_devices() -> List[Dict[str, Any]]:
         if not bluetooth_sections:
             return []
 
-        # Look for both legacy and current keys for connected devices
-        connected_devices_list = (
-            bluetooth_sections[0].get("device_connected", []) or
-            bluetooth_sections[0].get("devices_connected", []) 
+        section = bluetooth_sections[0]
+        # Look for both legacy and current keys
+        groups = (
+            (section.get("device_connected") or section.get("devices_connected") or [], True),
+            (section.get("device_not_connected") or section.get("devices_not_connected") or [], False),
         )
-        
-        for device_dict in connected_devices_list:
-            for device_name, device_info in device_dict.items():
-                devices.append({
-                    "name": device_name,
-                    "type": classify_device(device_name),
-                    "address": device_info.get("device_address", "N/A")
-                })
+        for device_list, is_connected in groups:
+            for device_dict in device_list:
+                for device_name, device_info in device_dict.items():
+                    address = (device_info or {}).get("device_address", "")
+                    devices.append(_make_device(device_name, address, is_connected))
 
     except Exception as e:
         print(f"Berry Error: Could not get devices via system_profiler. {e}")
