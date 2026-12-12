@@ -13,8 +13,8 @@
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
-    align-items: center;
-    justify-content: space-between;
+    align-items: stretch;
+    justify-content: flex-start;
     text-align: center;
     transition: background-color 0.3s ease;
     position: relative;
@@ -57,8 +57,9 @@
 
 /* General Component Styles using CSS Variables */
 #Berry-title {
+  flex: 0 0 auto;
   margin-top: 0;
-  margin-bottom: 15px;
+  margin-bottom: 12px;
   font-size: 16px;
   font-weight: 600;
   letter-spacing: 0.5px;
@@ -70,9 +71,11 @@
   flex-direction: column;
   gap: 10px;
   width: 100%;
-  max-height: 125px; /* Fits within the 200px container minus header/padding */
+  flex: 1 1 auto;   /* fill everything below the title, starting at the top */
+  min-height: 0;    /* lets the flex child shrink so it can scroll */
   overflow-y: auto;
   padding-right: 4px; /* Space for scrollbar */
+  box-sizing: border-box;
 }
 
 /* Custom Scrollbar */
@@ -91,8 +94,11 @@
 }
 
 .Berry-device-item {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
+  text-align: left;
+  border: 1px solid transparent;
   padding: 10px 15px;
   border-radius: 12px;
   font-size: 14px;
@@ -102,11 +108,41 @@
 }
 
 .Berry-device-item-empty {
+    margin: auto 0;
+    font-size: 13px;
     justify-content: center;
     color: var(--Berry-empty-text-color);
 }
 
+.Berry-device-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+/* Actively connected devices */
+.Berry-device-item.is-connected {
+  background-color: var(--Berry-connected-bg-color);
+}
+/* Status badge sitting on the icon's bottom-right corner */
+.Berry-status-dot {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background-color: var(--Berry-connected-dot-color);
+  border: 2px solid #ffffff;
+}
+#Berry-widget-container.dark-theme .Berry-status-dot {
+  border-color: #2c2d30;
+}
+
 .Berry-device-icon {
+  position: relative;
+  flex: 0 0 auto;
   width: 20px;
   height: 20px;
   margin-right: 12px;

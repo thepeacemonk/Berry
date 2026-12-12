@@ -268,6 +268,72 @@ def onigiri_widget_radius(default: int = 20) -> int:
     return default
 
 
+def _onigiri_module(name: str):
+    return sys.modules.get(f"{ONIGIRI_ADDON_ID}.{name}")
+
+
+def onigiri_theme_tokens(is_dark: bool) -> Optional[dict]:
+    """Resolved colors of the active Onigiri theme (e.g. Nord) for one mode.
+
+    On the deck screen Onigiri already publishes these as CSS variables, so
+    Berry binds to the variables directly and uses these values only as
+    fallbacks. They matter in places Onigiri doesn't style, like the Bento
+    settings preview. Returns None when Onigiri isn't available.
+    """
+    if not is_onigiri_detected():
+        return None
+    palette = {}
+    config_module = _onigiri_module("core.config")
+    try:
+        conf = config_module.get_config_readonly() if config_module else {}
+        colors = conf.get("colors", {}) if isinstance(conf, dict) else {}
+        palette = colors.get("dark" if is_dark else "light", {}) or {}
+    except Exception:
+        palette = {}
+    if not isinstance(palette, dict):
+        palette = {}
+
+    effect = {}
+    info = get_onigiri_info()
+    getter = info.get("get_widget_effect") if isinstance(info, dict) else None
+    if callable(getter):
+        try:
+            effect = getter("dark" if is_dark else "light") or {}
+        except Exception:
+            effect = {}
+
+    fg = palette.get("--fg", "#e0e0e0" if is_dark else "#333333")
+    inset = palette.get("--canvas-inset", "#2c2c2c" if is_dark else "#ffffff")
+    border = palette.get("--border", "#3a3a3a" if is_dark else "#d9d9d9")
+    stroke, _, border_color = str(effect.get("border") or "").partition(" solid ")
+    return {
+        "fg": fg,
+        "fg_subtle": palette.get("--fg-subtle", "#b0b3ba" if is_dark else "#63666c"),
+        "title": palette.get("--font-small-title-color") or palette.get("--fg-subtle", fg),
+        "inset": inset,
+        "border": border_color or border,
+        "stroke": stroke or "1px",
+        "accent": palette.get("--accent-color", "#4da3e8" if is_dark else "#0077C8"),
+        "box_bg": effect.get("background") or inset,
+        "blur": f"{effect.get('blur_px', 0)}px",
+    }
+
+
+def onigiri_font_css(selector: str) -> str:
+    """@font-face + --font-main for Onigiri's chosen main font, scoped to
+    ``selector``. Needed outside the deck screen (settings preview), where
+    Onigiri's font stylesheet isn't loaded."""
+    patcher = _onigiri_module("rendering.patcher")
+    generator = getattr(patcher, "generate_scoped_main_font_css", None)
+    if not callable(generator):
+        return ""
+    try:
+        block = generator(ONIGIRI_ADDON_ID, selector) or ""
+    except Exception:
+        return ""
+    return block.replace('<style id="onigiri-scoped-main-font">', "").replace("</style>", "")
+
+
 def main_menu_wallpaper(is_dark: bool) -> Optional[dict]:
     """Reads Onigiri's current deck-browser wallpaper for use as a preview backdrop.
 
